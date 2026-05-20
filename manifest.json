@@ -1,0 +1,27 @@
+{
+	"required_api_version": "^2.0.0",
+	"name": "VS Code directories",
+	"description": "Quickly open VS Code project directories",
+	"developer_name": "gbarre",
+	"icon": "images/icon.svg",
+	"preferences": [
+		{
+			"id": "code_kw",
+			"type": "keyword",
+			"name": "Trigger keyword",
+			"default_value": "code"
+		},
+		{
+			"id": "excluded_env_vars",
+			"type": "input",
+			"name": "Comma separated list of env vars to remove when starting vscode, e.g. PYTHONPATH"
+		},
+		{
+			"id": "scan_directories",
+			"type": "text",
+			"name": "Directories to scan (comma separated)",
+			"default_value": "",
+			"required": false
+		}
+	]
+}
