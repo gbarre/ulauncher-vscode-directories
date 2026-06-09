@@ -44,7 +44,7 @@ class Utils:
 
 
 class Code:
-    path_dirs = ("/usr/bin", "/bin", "/snap/bin")
+    path_dirs = ("/usr/bin", "/bin", "/snap/bin", "/run/current-system/sw/bin")
     variants = ("Code", "VSCodium")
 
     def __init__(self):
