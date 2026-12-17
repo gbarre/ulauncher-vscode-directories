@@ -2,7 +2,8 @@ import logging
 import os
 import pathlib
 import subprocess
-from fuzzywuzzy import fuzz, process
+import time
+
 from ulauncher.api.client.EventListener import EventListener
 from ulauncher.api.client.Extension import Extension
 from ulauncher.api.shared.action.ExtensionCustomAction import (
@@ -12,6 +13,7 @@ from ulauncher.api.shared.action.HideWindowAction import HideWindowAction
 from ulauncher.api.shared.action.RenderResultListAction import (
     RenderResultListAction,
 )
+from ulauncher.api.shared.action.SetUserQueryAction import SetUserQueryAction
 from ulauncher.api.shared.event import (
     ItemEnterEvent,
     KeywordQueryEvent,
@@ -19,11 +21,13 @@ from ulauncher.api.shared.event import (
     PreferencesUpdateEvent,
 )
 from ulauncher.api.shared.item.ExtensionResultItem import ExtensionResultItem
-from ulauncher.api.shared.item.ExtensionSmallResultItem import (
-    ExtensionSmallResultItem,
-)
 
-VERSION = "1.1.0"
+import folders
+
+VERSION = "1.2.0"
+# Ulauncher has no scrollbar, and Alt+1..9 gives direct access to 9 results
+MAX_RESULTS = 9
+PROJECTS_TTL = 10
 logger = logging.getLogger(__name__)
 LOG_FILE = "/tmp/ulauncher_vscode_debug.log"
 
@@ -84,7 +88,11 @@ class Code:
                 for entry in base_path.iterdir():
                     if entry.is_dir() and not entry.name.startswith("."):
                         if self.is_project_folder(entry):
-                            discovered_projects.append(entry)
+                            discovered_projects.append(
+                                folders.make_folder(
+                                    str(entry), str(base_path), True
+                                )
+                            )
                         else:
                             # Level 2 check
                             try:
@@ -93,33 +101,26 @@ class Code:
                                         sub_entry.is_dir()
                                         and self.is_project_folder(sub_entry)
                                     ):
-                                        discovered_projects.append(sub_entry)
+                                        discovered_projects.append(
+                                            folders.make_folder(
+                                                str(sub_entry),
+                                                str(base_path),
+                                                True,
+                                            )
+                                        )
                             except PermissionError:
                                 pass
             except Exception as e:
                 log_to_file(f"Error scanning {path_str}: {e}")
 
-        # Format items for final usage
-        recents = []
-        for proj_path in discovered_projects:
-            recents.append(
-                {
-                    "uri": str(proj_path),
-                    "label": proj_path.name,
-                    "icon": "folder",
-                    "option": "--folder-uri",
-                }
-            )
-
-        log_to_file(f"Discovered {len(recents)} project folders total.")
-        return recents
+        log_to_file(f"Discovered {len(discovered_projects)} project folders.")
+        return discovered_projects
 
     @staticmethod
     def is_project_folder(path):
-        # A folder is considered a project if it contains a git or vscode trace
-        return (path / ".git").exists() or (path / ".vscode").exists()
+        return folders.is_project(path)
 
-    def open_vscode(self, recent, excluded_env_vars):
+    def open_vscode(self, path, excluded_env_vars):
         if not self.is_installed():
             return
         current_env = os.environ.copy()
@@ -131,7 +132,7 @@ class Code:
 
         # Use path directory structure directly instead of uri scheme wrapper
         subprocess.run(
-            [self.installed_path, recent["uri"]],
+            [self.installed_path, path],
             env=current_env,
         )
 
@@ -147,44 +148,62 @@ class CodeExtension(Extension):
         self.subscribe(KeywordQueryEvent, KeywordQueryEventListener())
         self.subscribe(ItemEnterEvent, ItemEnterEventListener())
         self.subscribe(PreferencesEvent, PreferencesEventListener())
-        self.subscribe(PreferencesUpdateEvent, PreferencesUpdateEventListener())
-        self.code = Code()
-
-    def get_ext_result_items(self, query):
-        query = query.lower() if query else ""
-        recents = self.code.scan_directories_for_projects(
-            self.scan_directories
+        self.subscribe(
+            PreferencesUpdateEvent, PreferencesUpdateEventListener()
         )
+        self.code = Code()
+        self.index = folders.FolderIndex()
+        self._projects = []
+        self._projects_key = None
+        self._projects_expiry = 0.0
+
+    def configure_index(self):
+        self.index.configure(
+            folders.split_setting(self.index_directories),
+            folders.split_setting(self.excluded_directories),
+        )
+
+    def get_projects(self):
+        # This is called on every key stroke: avoid scanning each time
+        now = time.monotonic()
+        key = self.scan_directories
+        if key != self._projects_key or now > self._projects_expiry:
+            self._projects = self.code.scan_directories_for_projects(key)
+            self._projects_key = key
+            self._projects_expiry = now + PROJECTS_TTL
+        return self._projects
+
+    def find_folders(self, query):
+        query = query.strip()
+        if folders.is_path_query(query):
+            return folders.browse(query, MAX_RESULTS)
+
+        self.index.refresh_if_stale()
+        projects = self.get_projects()
+        if not query:
+            return projects[:MAX_RESULTS]
+
+        # The index can also contain the projects: keep each path only once
+        known = {project.path for project in projects}
+        candidates = projects + [
+            folder for folder in self.index.folders if folder.path not in known
+        ]
+        return folders.search(candidates, query, MAX_RESULTS)
+
+    def get_ext_result_items(self, query, keyword):
         items = []
-
-        if not recents:
-            return items
-
-        if query.strip() == "":
-            data = recents[:20]
-        else:
-            data = []
-            label_choices = [c["label"] for c in recents]
-            matches = process.extract(
-                query,
-                choices=label_choices,
-                limit=20,
-                scorer=fuzz.partial_ratio,
-            )
-            for match in matches:
-                if match[1] > 50:
-                    recent = next(
-                        (c for c in recents if c["label"] == match[0]), None
-                    )
-                    if recent and recent not in data:
-                        data.append(recent)
-
-        for recent in data:
+        for folder in self.find_folders(query):
+            path = folders.display_path(folder.path)
+            icon = "workspace" if folder.is_project else "folder"
             items.append(
-                ExtensionSmallResultItem(
-                    icon=Utils.get_path(f"images/{recent['icon']}.svg"),
-                    name=recent["label"],
-                    on_enter=ExtensionCustomAction(recent),
+                ExtensionResultItem(
+                    icon=Utils.get_path(f"images/{icon}.svg"),
+                    name=folder.name,
+                    description=path,
+                    on_enter=ExtensionCustomAction(folder.path),
+                    on_alt_enter=SetUserQueryAction(
+                        f"{keyword} {path.rstrip('/')}/"
+                    ),
                 )
             )
         return items
@@ -206,14 +225,16 @@ class KeywordQueryEventListener(EventListener):
             return RenderResultListAction(items)
 
         argument = event.get_argument() or ""
-        items.extend(extension.get_ext_result_items(argument))
+        items.extend(
+            extension.get_ext_result_items(argument, event.get_keyword())
+        )
         return RenderResultListAction(items)
 
 
 class ItemEnterEventListener(EventListener):
     def on_event(self, event, extension):
-        recent = event.get_data()
-        extension.code.open_vscode(recent, extension.excluded_env_vars)
+        path = event.get_data()
+        extension.code.open_vscode(path, extension.excluded_env_vars)
 
 
 class PreferencesEventListener(EventListener):
@@ -223,6 +244,13 @@ class PreferencesEventListener(EventListener):
         extension.scan_directories = event.preferences.get(
             "scan_directories", ""
         )
+        extension.index_directories = event.preferences.get(
+            "index_directories", ""
+        )
+        extension.excluded_directories = event.preferences.get(
+            "excluded_directories", ""
+        )
+        extension.configure_index()
 
 
 class PreferencesUpdateEventListener(EventListener):
@@ -233,6 +261,12 @@ class PreferencesUpdateEventListener(EventListener):
             extension.excluded_env_vars = event.new_value
         if event.id == "scan_directories":
             extension.scan_directories = event.new_value
+        if event.id == "index_directories":
+            extension.index_directories = event.new_value
+            extension.configure_index()
+        if event.id == "excluded_directories":
+            extension.excluded_directories = event.new_value
+            extension.configure_index()
 
 
 if __name__ == "__main__":

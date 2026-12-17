@@ -22,6 +22,18 @@
 			"name": "Directories to scan (comma separated)",
 			"default_value": "",
 			"required": false
+		},
+		{
+			"id": "index_directories",
+			"type": "input",
+			"name": "Search any folder under these directories (comma separated)",
+			"default_value": "~"
+		},
+		{
+			"id": "excluded_directories",
+			"type": "input",
+			"name": "Folders to ignore (names, patterns or full paths, comma separated)",
+			"default_value": "node_modules, __pycache__, site-packages, venv"
 		}
 	]
 }
